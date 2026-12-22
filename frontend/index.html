@@ -429,6 +429,21 @@
               </div>
             </article>
 
+            <!-- Filled only from a real GET /api/journeys/{id}/safety response; hidden otherwise. -->
+            <article id="assessment-card" class="card" hidden>
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">Safety assessment</h2>
+                  <p id="assessment-subtitle" class="card-subtitle">Detected anomalies and the recommended next step.</p>
+                </div>
+                <span id="assessment-risk-badge" class="badge badge-neutral">—</span>
+              </div>
+              <div id="assessment-anomalies"></div>
+              <p class="field-hint" style="margin-top:12px">Recommended action</p>
+              <p id="assessment-action" class="journey-row-title">—</p>
+              <p id="assessment-source-note" class="field-hint" style="margin-top:10px" hidden></p>
+            </article>
+
             <article class="card contact-card">
               <div class="card-header">
                 <div>

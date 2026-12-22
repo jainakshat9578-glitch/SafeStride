@@ -86,6 +86,36 @@
     return /^\+?[0-9]{7,15}$/.test(cleaned);
   }
 
+  /*
+   * Normalise a phone number for the backend, which requires exactly 10 digits.
+   * Spaces, dashes, dots and brackets are removed, then one optional leading "+91".
+   * Returns { ok: true, phone: '9876543210' } or { ok: false, message: '...' } with a
+   * specific reason so the form can explain what to fix.
+   */
+  function normalizePhone(value) {
+    var cleaned = String(value == null ? '' : value).replace(/[\s().\-]/g, '');
+    if (!cleaned) {
+      return { ok: false, message: 'Enter your trusted contact’s 10-digit phone number.' };
+    }
+    if (!/^\+?\d+$/.test(cleaned)) {
+      return { ok: false, message: 'Use digits only. Spaces and a leading +91 are fine; letters and symbols are not.' };
+    }
+    var digits = cleaned;
+    if (cleaned.charAt(0) === '+') {
+      if (cleaned.slice(0, 3) !== '+91') {
+        return { ok: false, message: 'Only +91 numbers are supported. Enter the 10-digit number, with or without +91.' };
+      }
+      digits = cleaned.slice(3);
+    }
+    if (digits.length !== 10) {
+      return {
+        ok: false,
+        message: 'Phone number must be exactly 10 digits (you entered ' + digits.length + '). A +91 prefix is optional.'
+      };
+    }
+    return { ok: true, phone: digits };
+  }
+
   function telHref(phone) {
     return 'tel:' + String(phone || '').replace(/[^0-9+]/g, '');
   }
@@ -138,6 +168,7 @@
     greetingForHour: greetingForHour,
     initials: initials,
     isValidPhone: isValidPhone,
+    normalizePhone: normalizePhone,
     telHref: telHref,
     smsHref: smsHref,
     toNumber: toNumber,

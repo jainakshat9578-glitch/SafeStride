@@ -31,10 +31,12 @@
       health: function () { return endpoint('/api/health'); },
       journeys: function () { return endpoint('/api/journeys'); },
       journey: function (id) { return endpoint('/api/journeys/' + encodeURIComponent(id)); },
-      checkins: function (id) { return endpoint('/api/journeys/' + encodeURIComponent(id) + '/checkins'); },
+      checkins: function (id) { return endpoint('/api/journeys/' + encodeURIComponent(id) + '/checkin'); },
       complete: function (id) { return endpoint('/api/journeys/' + encodeURIComponent(id) + '/complete'); },
       safety: function (id) { return endpoint('/api/journeys/' + encodeURIComponent(id) + '/safety'); },
-      history: function () { return endpoint('/api/journeys/history'); }
+      // History is the plain journeys list (GET /api/journeys). The backend has no
+      // /history route and no student_name filter; see loadRemoteHistory() in app.js.
+      history: function () { return endpoint('/api/journeys'); }
     },
 
     /*

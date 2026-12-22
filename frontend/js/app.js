@@ -263,7 +263,13 @@
       } else if (status === 'escalated' || status === 'emergency') {
         orb.classList.add('danger');
         title.textContent = 'Escalation active';
-        meta.textContent = 'Your trusted contact may have been alerted. Open the active journey for details.';
+        // SafeStride sends no SMS, call or email. Say exactly what exists.
+        meta.textContent = 'An escalation record has been created. No external notification has been sent. Open the active journey for details.';
+      } else if (status === 'attention') {
+        orb.classList.add('warn');
+        title.textContent = 'Needs attention';
+        meta.textContent = (state.safety && state.safety.recommendedAction) ||
+          'Open the active journey to review the safety assessment.';
       } else if (status === 'check_in_due' || status === 'due') {
         orb.classList.add('warn');
         title.textContent = 'Check-in due';
@@ -338,7 +344,7 @@
     var duration = last.durationMinutes !== undefined
       ? last.durationMinutes
       : utils.elapsedMinutes(startedAt, completedAt);
-    var checkins = last.checkinCount || 0;
+    var checkins = last.checkinCount === null ? null : (last.checkinCount || 0);
 
     container.innerHTML = '<div class="journey-row">' +
       '<div class="journey-row-main">' +
@@ -346,7 +352,7 @@
         '<div class="journey-row-meta">' +
           utils.escapeHtml(utils.formatDateTime(startedAt)) + ' · ' +
           utils.escapeHtml(utils.formatDuration(duration)) + ' · ' +
-          checkins + ' check-in' + (checkins === 1 ? '' : 's') +
+          (checkins === null ? 'check-ins not recorded' : checkins + ' check-in' + (checkins === 1 ? '' : 's')) +
         '</div>' +
       '</div>' +
       sourceBadge(last.source) +
@@ -391,8 +397,66 @@
     utils.$('#active-safety').textContent = safetyLabel(safety);
 
     renderContact(journey);
+    renderSafetyAssessment(journey);
     renderBattery();
     updateCountdown();
+  }
+
+  var ANOMALY_LABELS = {
+    missed_checkin: 'Missed check-in',
+    route_deviation: 'Route deviation',
+    battery_low: 'Low battery',
+    network_unavailable: 'Network unavailable',
+    time_deviation: 'Running late'
+  };
+
+  /*
+   * Shows the backend's latest safety assessment: risk level, each detected anomaly and the
+   * recommended action. Everything shown comes from the GET .../safety response. The card is
+   * hidden for demo journeys and until the first real assessment arrives, so nothing is invented.
+   */
+  function renderSafetyAssessment(journey) {
+    var card = utils.$('#assessment-card');
+    var safety = state.safety;
+
+    if (!card) return;
+    if (!journey || journey.source !== 'backend' || !safety || !safety.isAssessment) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+
+    var riskBadge = utils.$('#assessment-risk-badge');
+    var riskClass = { low: 'badge-safe', medium: 'badge-warn', high: 'badge-danger' }[safety.riskLevel] || 'badge-neutral';
+    riskBadge.className = 'badge ' + riskClass;
+    riskBadge.textContent = (safety.riskLevel ? safety.riskLevel.charAt(0).toUpperCase() + safety.riskLevel.slice(1) + ' risk' : 'Risk unknown') +
+      (safety.riskScore !== null ? ' · ' + safety.riskScore + '/100' : '');
+
+    var list = utils.$('#assessment-anomalies');
+    if (!safety.anomalies.length) {
+      list.innerHTML = '<p class="field-hint">No anomalies detected in the latest assessment.</p>';
+    } else {
+      list.innerHTML = safety.anomalies.map(function (anomaly) {
+        var severityClass = { high: 'badge-danger', medium: 'badge-warn' }[anomaly.severity] || 'badge-neutral';
+        var label = ANOMALY_LABELS[anomaly.type] || anomaly.type.replace(/_/g, ' ');
+        return '<div class="journey-row">' +
+          '<div class="journey-row-main">' +
+            '<div class="journey-row-title">' + utils.escapeHtml(label) + '</div>' +
+            '<div class="journey-row-meta">' + utils.escapeHtml(anomaly.description) + '</div>' +
+          '</div>' +
+          '<span class="badge ' + severityClass + '">' + utils.escapeHtml(anomaly.severity) + '</span>' +
+        '</div>';
+      }).join('');
+    }
+
+    utils.$('#assessment-action').textContent = safety.recommendedAction || 'No recommendation available.';
+
+    var note = utils.$('#assessment-source-note');
+    var degraded = safety.assessmentSource === 'temporary_fallback';
+    note.hidden = !degraded;
+    note.textContent = degraded
+      ? 'This is a basic fallback assessment because the safety engine was unavailable on the server.'
+      : '';
   }
 
   function startSourceLabel(source) {
@@ -411,16 +475,25 @@
     var escalation = state.safety && state.safety.escalationStatus;
     var box = utils.$('#escalation-box');
     var text = utils.$('#escalation-text');
-    var escalated = escalation === 'escalated' || escalation === 'triggered' || escalation === 'active';
+    // 'escalated' = trusted-contact step reached, 'recorded' = in-app escalation record exists.
+    var escalated = escalation === 'escalated' || escalation === 'recorded' ||
+      escalation === 'triggered' || escalation === 'active';
 
     box.classList.toggle('escalated', escalated);
 
     if (journey.source === 'demo') {
       text.textContent = 'Demo mode: escalation is simulated and no one has been alerted.';
     } else if (escalated) {
-      var notifiedAt = state.safety.trustedContactNotifiedAt;
-      text.textContent = 'Escalation is active.' +
-        (notifiedAt ? ' Trusted contact notified at ' + utils.formatTime(notifiedAt) + '.' : ' Contact your trusted person if you need help.');
+      // SafeStride has no SMS/call/email provider, so it can only ever record an escalation.
+      // "A record has been created" is stated only when the backend returned one.
+      var record = state.safety.escalation;
+      if (record) {
+        text.textContent = (record.message ? record.message + ' ' : '') +
+          'An escalation record has been created. No external notification has been sent.';
+      } else {
+        text.textContent = (state.safety.recommendedAction || 'Please check in to confirm you are safe.') +
+          ' No external notification has been sent.';
+      }
     } else if (state.safety) {
       text.textContent = 'No escalation. Your trusted contact has not been alerted.';
     } else {
@@ -489,7 +562,7 @@
       var duration = entry.durationMinutes !== undefined
         ? entry.durationMinutes
         : utils.elapsedMinutes(entry.startedAt, entry.completedAt);
-      var checkins = entry.checkinCount || 0;
+      var checkins = entry.checkinCount === null ? 'not recorded' : (entry.checkinCount || 0);
 
       return '<article class="card history-item">' +
         '<div class="history-item-top">' +
@@ -513,9 +586,23 @@
   function combinedHistory() {
     var byId = {};
     var merged = [];
+    var localById = {};
+
+    state.history.forEach(function (entry) {
+      localById[entry.id] = entry;
+    });
 
     state.remoteHistory.forEach(function (entry) {
       byId[entry.id] = true;
+      // The backend list has no check-in count or measured duration. When this device
+      // recorded the journey itself, use its numbers instead of showing nothing.
+      var local = localById[entry.id];
+      if (local) {
+        entry = Object.assign({}, entry, {
+          checkinCount: entry.checkinCount !== null ? entry.checkinCount : local.checkinCount,
+          durationMinutes: local.durationMinutes
+        });
+      }
       merged.push(entry);
     });
 
@@ -640,16 +727,19 @@
       setFieldError('expected-duration', 'error-duration', 'Enter a duration between 5 and 240 minutes.');
       valid = false;
     }
-    if (!isFinite(interval) || interval < 1 || interval > 120) {
-      setFieldError('checkin-interval', 'error-interval', 'Choose a valid check-in interval.');
+    // The backend accepts check-in intervals of 5 to 60 minutes.
+    if (!isFinite(interval) || interval < 5 || interval > 60) {
+      setFieldError('checkin-interval', 'error-interval', 'Choose a check-in interval between 5 and 60 minutes.');
       valid = false;
     }
     if (contactName.length < 2) {
       setFieldError('contact-name', 'error-contact-name', 'Enter your trusted contact’s name.');
       valid = false;
     }
-    if (!utils.isValidPhone(contactPhone)) {
-      setFieldError('contact-phone', 'error-contact-phone', 'Enter a valid phone number, including country code if needed.');
+    // The backend needs exactly 10 digits. Spaces and an optional +91 are removed here.
+    var phone = utils.normalizePhone(contactPhone);
+    if (!phone.ok) {
+      setFieldError('contact-phone', 'error-contact-phone', phone.message);
       valid = false;
     }
 
@@ -660,9 +750,44 @@
         destination: cfg.DEMO_DESTINATIONS.filter(function (item) { return item.id === destinationId; })[0],
         expectedDurationMinutes: Math.round(duration),
         checkinIntervalMinutes: Math.round(interval),
-        trustedContact: { name: contactName, phone: contactPhone }
+        trustedContact: { name: contactName, phone: phone.ok ? phone.phone : contactPhone }
       }
     };
+  }
+
+  /*
+   * The backend answers 422 with { error, detail, fields: [{ field, message }] }.
+   * Show each message next to the form field it belongs to, in plain language.
+   * Returns true if at least one message was shown on the form.
+   */
+  var SERVER_FIELD_MAP = {
+    student_name: ['student-name', 'error-student-name', 'Enter your name (up to 100 characters).'],
+    destination: ['destination-select', 'error-destination', 'Choose a destination.'],
+    duration_minutes: ['expected-duration', 'error-duration', 'Enter a duration between 5 and 240 minutes.'],
+    checkin_interval_minutes: ['checkin-interval', 'error-interval', 'Choose a check-in interval between 5 and 60 minutes.'],
+    trusted_contact_name: ['contact-name', 'error-contact-name', 'Enter your trusted contact’s name (up to 100 characters).'],
+    trusted_contact_phone: ['contact-phone', 'error-contact-phone', 'Enter a 10-digit phone number. A +91 prefix is optional.']
+  };
+
+  function showServerValidationErrors(error) {
+    var fields = error && error.data && Array.isArray(error.data.fields) ? error.data.fields : [];
+    var shownOnForm = 0;
+    var other = [];
+
+    fields.forEach(function (item) {
+      var target = SERVER_FIELD_MAP[item.field];
+      if (target) {
+        setFieldError(target[0], target[1], target[2]);
+        shownOnForm += 1;
+      } else {
+        other.push(item.field + ': ' + item.message);
+      }
+    });
+
+    if (other.length) {
+      ui.showToast('The server rejected the journey details. ' + other.join('; '), 'error');
+    }
+    return shownOnForm > 0;
   }
 
   function requestStartLocation(fromSubmit) {
@@ -813,6 +938,12 @@
           return;
         }
 
+        // 422: put each message next to its field. Anything else gets a plain toast.
+        if (error && error.status === 422 && showServerValidationErrors(error)) {
+          ui.showToast('Please correct the highlighted fields.', 'error');
+          return;
+        }
+
         ui.showToast(utils.errorMessage(error), 'error');
       });
     }).catch(function () {
@@ -860,6 +991,9 @@
 
       var checkin = {
         checkedInAt: new Date().toISOString(),
+        // Device-reported connectivity at the moment of the check-in (not proof the backend
+        // is reachable). Stored with queued check-ins so a later sync reports the true state.
+        networkAvailable: device.isOnline(),
         location: locationResult.ok
           ? {
               lat: locationResult.coords.lat,
@@ -1237,8 +1371,16 @@
       return Promise.resolve();
     }
 
-    return api.getHistory(state.profile.studentName).then(function (raw) {
-      state.remoteHistory = api.normalizeHistory(raw);
+    var studentKey = state.profile.studentName.trim().toLowerCase();
+
+    return api.getHistory().then(function (raw) {
+      // GET /api/journeys returns every journey and has no student filter, so narrow it
+      // here: this student's journeys only, and not the one still in progress (that one
+      // has its own "Active journey" view). This is display filtering, not access control.
+      state.remoteHistory = api.normalizeHistory(raw).filter(function (entry) {
+        return entry.status !== 'active' &&
+          String(entry.studentName || '').trim().toLowerCase() === studentKey;
+      });
       state.backendReachable = true;
       renderChrome();
       renderHistory();
@@ -1419,6 +1561,7 @@
     var labels = {
       safe: 'Safe',
       check_in_due: 'Check-in due',
+      attention: 'Needs attention',
       due: 'Check-in due',
       escalated: 'Escalated',
       emergency: 'Emergency',

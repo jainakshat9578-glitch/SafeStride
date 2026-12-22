@@ -130,7 +130,12 @@ def assess(journey: dict, checkins: list[dict]) -> Assessment:
     engine = _load_engine()
     if engine is not None:
         try:
-            raw = engine({**journey, "evaluated_at": timeutils.to_iso(now)}, checkins)
+            # grace_period_minutes keeps the engine's "overdue" rule identical to the one
+            # the backend uses when it records an escalation (config.GRACE_PERIOD_MINUTES).
+            raw = engine(
+                {**journey, "evaluated_at": timeutils.to_iso(now), "grace_period_minutes": config.GRACE_PERIOD_MINUTES},
+                checkins,
+            )
             return _normalize(raw)
         except Exception:
             # A bug in the engine must not take the whole API down during a demo.

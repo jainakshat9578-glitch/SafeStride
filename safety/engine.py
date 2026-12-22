@@ -15,7 +15,7 @@ must not be mixed in a single comparison (``ValueError``).
 from __future__ import annotations
 
 import math
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional, Union
 
 DateLike = Union[datetime, str]
@@ -26,6 +26,7 @@ DateLike = Union[datetime, str]
 DEFAULT_GRACE_PERIOD_MINUTES = 10
 DEFAULT_APPROACHING_WINDOW_MINUTES = 15
 DEFAULT_MAX_DEVIATION_M = 300
+DEFAULT_CONFIRMATION_WAIT_MINUTES = 10  # same default as evaluate_escalation
 BATTERY_WARNING_MAX = 30  # 15..30 inclusive -> warning
 BATTERY_CRITICAL_BELOW = 15  # < 15 -> critical
 EARTH_RADIUS_M = 6_371_000.0
@@ -406,4 +407,160 @@ def prepare_offline_events(events: Iterable[Any]) -> dict:
         "invalid": invalid,
         "total_received": total,
         "accepted_count": len(valid),
+    }
+
+# ---------------------------------------------------------------------------
+# 8. Backend entry point (API_CONTRACT.md section 6)
+# ---------------------------------------------------------------------------
+# Escalation ladder position -> numeric level used by the API.
+_ESCALATION_LEVELS = {ACTION_NORMAL: 0, ACTION_REMINDER: 1, ACTION_CONFIRMATION: 2, ACTION_TRUSTED: 3}
+
+# Engine anomaly code -> (API anomaly type, severity).
+_ANOMALY_TYPES = {
+    "missed_checkin": ("missed_checkin", "high"),
+    "route_deviation": ("route_deviation", "high"),
+    "battery_critical": ("battery_low", "high"),
+    "battery_low": ("battery_low", "medium"),
+    "network_offline": ("network_unavailable", "medium"),
+}
+
+
+def _nearest_point_on_segment(point: tuple, start: tuple, end: tuple) -> tuple:
+    """Point on the straight line ``start``->``end`` that is closest to ``point``.
+
+    All arguments are ``(lat, lon)``. A local flat projection around ``point`` is used to
+    find the closest spot, which is accurate at journey scale. The actual distance is
+    then measured with ``haversine_distance_m``.
+    """
+    lat0, lon0 = point
+    k = math.cos(math.radians(lat0))
+    ax, ay = (start[1] - lon0) * k, start[0] - lat0
+    bx, by = (end[1] - lon0) * k, end[0] - lat0
+    dx, dy = bx - ax, by - ay
+    length_sq = dx * dx + dy * dy
+    # t: how far along the segment the point projects (0 = start, 1 = destination).
+    t = 0.0 if length_sq == 0 else max(0.0, min(1.0, -(ax * dx + ay * dy) / length_sq))
+    return (start[0] + t * (end[0] - start[0]), start[1] + t * (end[1] - start[1]))
+
+
+def _iso_z(value: datetime) -> str:
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def calculate_safety_score(journey_data: dict, checkins: list) -> dict:
+    """Assess one journey for the backend, using only the functions above.
+
+    ``journey_data`` is a journey record with these keys: ``status``, ``next_checkin``,
+    ``checkin_interval_minutes``, ``start_latitude``/``start_longitude``,
+    ``destination_latitude``/``destination_longitude``.
+    Optional keys: ``evaluated_at`` (ISO-8601, defaults to now in UTC),
+    ``grace_period_minutes`` (defaults to ``DEFAULT_GRACE_PERIOD_MINUTES``) and
+    ``confirmation_requested_at`` (when the app asked the student to confirm).
+
+    ``checkins`` is a list of dicts, oldest first, with ``latitude``, ``longitude``,
+    ``battery_level`` and ``network_available``. Only the LATEST check-in is used, so the
+    result describes the last known state and no movement trail is built.
+
+    Returns ``safety_score`` (100 - risk_score), ``risk_score``, ``risk_level`` (lowercase),
+    ``detected_anomalies`` (objects with type, severity, description, detected_at),
+    ``escalation_level`` (0-3), ``recommended_action``, ``next_escalation_at`` (or None)
+    and the engine's ``signals`` breakdown. Nothing is sent to anyone.
+
+    Check-in timing rules:
+    * Journeys that are not ``active`` have no scheduled check-in, so no overdue signal.
+    * The "approaching deadline" window is capped at half the check-in interval. With the
+      default 15-minute window a 10-minute interval would be "approaching" all the time.
+    * If ``confirmation_requested_at`` is not supplied and the check-in is overdue, the
+      confirmation request is taken to start when the grace period ended. This lets the
+      ladder reach trusted-contact escalation after ``DEFAULT_CONFIRMATION_WAIT_MINUTES``.
+    """
+    evaluated_at = journey_data.get("evaluated_at")
+    now = _to_datetime(evaluated_at if evaluated_at is not None else datetime.now(timezone.utc), "evaluated_at")
+    stamp = evaluated_at if isinstance(evaluated_at, str) else _iso_z(now)
+
+    active = journey_data.get("status", "active") == "active"
+    due = journey_data.get("next_checkin") if active else None
+    grace = journey_data.get("grace_period_minutes", DEFAULT_GRACE_PERIOD_MINUTES)
+
+    window = DEFAULT_APPROACHING_WINDOW_MINUTES
+    interval = journey_data.get("checkin_interval_minutes")
+    if _is_number(interval) and interval > 0:
+        window = min(window, interval / 2)
+
+    latest = checkins[-1] if checkins else {}
+    battery = latest.get("battery_level")
+    network = latest.get("network_available")
+    if not isinstance(network, bool):
+        network = None
+
+    # Distance of the latest check-in from the straight start->destination line.
+    distance = None
+    point = (latest.get("latitude"), latest.get("longitude"))
+    start = (journey_data.get("start_latitude"), journey_data.get("start_longitude"))
+    end = (journey_data.get("destination_latitude"), journey_data.get("destination_longitude"))
+    if _valid_coord(point) and _valid_coord(start) and _valid_coord(end):
+        distance = haversine_distance_m(*point, *_nearest_point_on_segment(point, start, end))
+
+    result = evaluate_safety(
+        due, now, battery, network, distance,
+        grace_period_minutes=grace, approaching_window_minutes=window,
+    )
+
+    # Plain-language details for each anomaly code the engine reported.
+    details = {
+        "route_deviation": f"Last check-in was about {round(distance or 0)} m from the direct route.",
+        "battery_critical": f"Battery critically low at {battery}%.",
+        "battery_low": f"Battery is low at {battery}%.",
+        "network_offline": "Device reported no network at the last check-in.",
+    }
+    if due is not None:
+        minutes_late = evaluate_checkin_status(due, now, grace, window)["minutes_past_due"]
+        details["missed_checkin"] = f"Check-in is {round(minutes_late)} minutes past due (grace period {grace:g} min)."
+    anomalies = [
+        {
+            "type": _ANOMALY_TYPES[code][0],
+            "severity": _ANOMALY_TYPES[code][1],
+            "description": details.get(code, code),
+            "detected_at": stamp,
+        }
+        for code in result["detected_anomalies"]
+    ]
+
+    level = 0
+    next_escalation_at = None
+    if due is not None:
+        overdue = result["signals"]["checkin"] == "overdue"
+        grace_end = _to_datetime(due, "next_checkin") + timedelta(minutes=grace)
+        requested_at = journey_data.get("confirmation_requested_at")
+        if requested_at is None and overdue:
+            requested_at = grace_end
+        decision = evaluate_escalation(
+            due, now, result["risk_level"],
+            grace_period_minutes=grace,
+            confirmation_wait_minutes=DEFAULT_CONFIRMATION_WAIT_MINUTES,
+            confirmation_requested_at=requested_at,
+            approaching_window_minutes=window,
+        )
+        level = _ESCALATION_LEVELS[decision["action"]]
+
+        # When the next ladder step is due, if the check-in stays overdue.
+        upcoming = None
+        if level < 2:
+            upcoming = grace_end
+        elif level == 2 and overdue and requested_at is not None:
+            upcoming = _to_datetime(requested_at, "confirmation_requested_at") + timedelta(
+                minutes=DEFAULT_CONFIRMATION_WAIT_MINUTES
+            )
+        if upcoming is not None and upcoming > now:
+            next_escalation_at = _iso_z(upcoming)
+
+    return {
+        "safety_score": 100 - result["risk_score"],
+        "risk_score": result["risk_score"],
+        "risk_level": result["risk_level"].lower(),
+        "detected_anomalies": anomalies,
+        "escalation_level": level,
+        "recommended_action": result["recommended_action"],
+        "next_escalation_at": next_escalation_at,
+        "signals": result["signals"],
     }

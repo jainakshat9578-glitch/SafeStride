@@ -100,7 +100,7 @@ def test_route_from_coordinates():
     far = assess_route_deviation((51.5, -0.1), (51.51, -0.1))
     assert far["status"] == "deviation_detected"
     near = assess_route_deviation((51.5, -0.1), (51.5005, -0.1))
-    asser                                                                                                                                                                                                                                                                                                                                                                           t near["status"] == "normal"
+    assert near["status"] == "normal"
 
 def test_missing_coordinates():
     assert assess_route_deviation(None, (1, 1))["status"] == "location_unavailable"

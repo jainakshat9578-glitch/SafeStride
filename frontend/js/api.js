@@ -5,12 +5,12 @@
  * journey shape defined in app.js, so adapting to a different API contract only
  * requires changes to config.js and the payload/response mappers below.
  *
- * Assumed contract (API_CONTRACT.md was not available in this workspace):
+ * Endpoints (see API_CONTRACT.md):
  *   POST /api/journeys
  *   GET  /api/journeys/{id}
- *   POST /api/journeys/{id}/checkins
+ *   POST /api/journeys/{id}/checkin
  *   POST /api/journeys/{id}/complete
- *   GET  /api/journeys/history?student_name=...
+ *   GET  /api/journeys            (history; no server-side student filter)
  *   GET  /api/journeys/{id}/safety
  */
 (function (global) {
@@ -113,33 +113,40 @@
     return payload;
   }
 
+  // Field names are exactly those of the backend's JourneyCreate model (backend/models.py):
+  // student_name, destination, trusted_contact_name, trusted_contact_phone, duration_minutes,
+  // checkin_interval_minutes, start_latitude/longitude, destination_latitude/longitude.
+  // Nothing else is sent. The phone is normalised to 10 digits (spaces and +91 removed);
+  // if it cannot be normalised the raw value is sent so the backend reports the error.
   function buildCreatePayload(journey) {
+    var phone = utils.normalizePhone(journey.trustedContact.phone);
     return {
       student_name: journey.studentName,
-      destination_name: journey.destination.name,
-      destination_lat: journey.destination.lat,
-      destination_lng: journey.destination.lng,
+      destination: journey.destination.name,
       trusted_contact_name: journey.trustedContact.name,
-      trusted_contact_phone: journey.trustedContact.phone,
-      expected_duration_minutes: journey.expectedDurationMinutes,
+      trusted_contact_phone: phone.ok ? phone.phone : journey.trustedContact.phone,
+      duration_minutes: journey.expectedDurationMinutes,
       checkin_interval_minutes: journey.checkinIntervalMinutes,
-      start_lat: journey.startLocation ? journey.startLocation.lat : null,
-      start_lng: journey.startLocation ? journey.startLocation.lng : null,
-      start_location_source: journey.startLocationSource,
-      started_at: journey.startedAt
+      start_latitude: journey.startLocation ? journey.startLocation.lat : null,
+      start_longitude: journey.startLocation ? journey.startLocation.lng : null,
+      destination_latitude: journey.destination.lat,
+      destination_longitude: journey.destination.lng
     };
   }
 
+  // Body fields follow API_CONTRACT.md: latitude, longitude, battery_level, network_available.
+  // Coordinates are sent as a pair or not at all (the backend rejects a lone latitude).
+  // network_available is omitted when unknown: the backend treats a missing value as unknown.
   function buildCheckinPayload(checkin) {
-    return {
-      status: 'safe',
-      checked_in_at: checkin.checkedInAt,
-      lat: checkin.location ? checkin.location.lat : null,
-      lng: checkin.location ? checkin.location.lng : null,
-      location_accuracy: checkin.location ? checkin.location.accuracy : null,
-      battery_level: checkin.battery ? checkin.battery.level : null,
-      battery_charging: checkin.battery ? checkin.battery.charging : null
+    var payload = {
+      latitude: checkin.location ? checkin.location.lat : null,
+      longitude: checkin.location ? checkin.location.lng : null,
+      battery_level: checkin.battery ? checkin.battery.level : null
     };
+    if (typeof checkin.networkAvailable === 'boolean') {
+      payload.network_available = checkin.networkAvailable;
+    }
+    return payload;
   }
 
   function buildCompletionPayload(journey) {
@@ -223,14 +230,21 @@
       startedAt: startedAt,
       expectedArrival: utils.firstDefined(source.expected_arrival, source.expected_arrival_time) ||
         new Date(new Date(startedAt).getTime() + duration * 60000).toISOString(),
+      // The backend's due time (next_checkin) is authoritative. If a response omits it, keep the
+      // time we already had instead of restarting the countdown from "now", which would hide an
+      // overdue check-in.
       nextCheckinAt: utils.firstDefined(
+        source.next_checkin,
         source.next_checkin_at,
         source.next_check_in_at,
-        source.next_checkin_due_at
+        source.next_checkin_due_at,
+        fallback.nextCheckinAt
       ) || new Date(Date.now() + interval * 60000).toISOString(),
-      lastCheckinAt: utils.firstDefined(source.last_checkin_at, source.last_check_in_at, null),
-      checkinCount: Number(utils.firstDefined(source.checkin_count, source.check_ins_count, 0)) || 0,
-      safetyStatus: String(utils.firstDefined(source.safety_status, source.status, 'unknown')).toLowerCase(),
+      lastCheckinAt: utils.firstDefined(source.last_checkin_at, source.last_check_in_at, fallback.lastCheckinAt, null),
+      checkinCount: Number(utils.firstDefined(source.total_checkins, source.checkin_count, source.check_ins_count, 0)) || 0,
+      // The journey's `status` ("active"/"completed") is lifecycle state, not a safety status,
+      // so it is not used here. The safety status comes from GET .../safety (normalizeSafety).
+      safetyStatus: String(utils.firstDefined(source.safety_status, fallback.safetyStatus, 'unknown')).toLowerCase(),
       status: 'active',
       completedAt: null
     };
@@ -242,14 +256,16 @@
       source = source.checkin;
     }
     return {
+      // API_CONTRACT.md names first: next_checkin, checkin_number.
       nextCheckinAt: utils.firstDefined(
+        source.next_checkin,
         source.next_checkin_at,
         source.next_check_in_at,
         source.next_checkin_due_at,
         source.next_checkin_due
       ),
       safetyStatus: utils.firstDefined(source.safety_status, source.status, null),
-      checkinCount: utils.firstDefined(source.checkin_count, source.check_ins_count, null)
+      checkinCount: utils.firstDefined(source.checkin_number, source.checkin_count, source.check_ins_count, null)
     };
   }
 
@@ -259,24 +275,79 @@
       source = source.safety;
     }
 
-    var escalated = source.escalated === true || source.escalation_triggered === true;
-    var escalationStatus = String(utils.firstDefined(
-      source.escalation_status,
-      escalated ? 'escalated' : null,
-      'none'
-    )).toLowerCase();
+    /*
+     * Reads GET /api/journeys/{id}/safety exactly as the backend returns it:
+     *   risk_level ("low"|"medium"|"high"), risk_score, safety_score, escalation_level (0-3),
+     *   detected_anomalies [{type, severity, description, detected_at}], recommended_action,
+     *   next_escalation_at, escalation (null, or an in-app record), assessment_source.
+     * Nothing is invented: a missing field stays null / empty.
+     */
+    var level = utils.toNumber(source.escalation_level);
+    var riskLevel = source.risk_level ? String(source.risk_level).toLowerCase() : null;
+    var record = source.escalation && typeof source.escalation === 'object' ? source.escalation : null;
+
+    var anomalies = (Array.isArray(source.detected_anomalies) ? source.detected_anomalies : []).map(function (item) {
+      return {
+        type: String(utils.firstDefined(item && item.type, 'unknown')),
+        severity: String(utils.firstDefined(item && item.severity, 'low')).toLowerCase(),
+        description: String(utils.firstDefined(item && item.description, '')),
+        detectedAt: utils.firstDefined(item && item.detected_at, null)
+      };
+    });
+
+    /*
+     * UI status, derived only from the real fields above:
+     *   escalation_level 3        -> 'escalated'     (trusted-contact step reached)
+     *   escalation_level 1 or 2   -> 'check_in_due'  (reminder / asked to confirm)
+     *   level 0 and risk "low"    -> 'safe'
+     *   level 0 and risk medium/high -> 'attention'  (anomalies present, no escalation yet)
+     *   anything else             -> 'unknown'
+     */
+    var status = 'unknown';
+    if (level !== null) {
+      if (level >= 3) status = 'escalated';
+      else if (level >= 1) status = 'check_in_due';
+      else if (riskLevel === 'low') status = 'safe';
+      else if (riskLevel === 'medium' || riskLevel === 'high') status = 'attention';
+    }
+
+    // 'escalated' = trusted-contact step; 'recorded' = an in-app escalation record exists
+    // (check-in overdue) but the trusted-contact step has not been reached.
+    var recordLevel = record ? utils.toNumber(record.level) : null;
+    var escalationStatus = 'none';
+    if ((level !== null && level >= 3) || (recordLevel !== null && recordLevel >= 3)) {
+      escalationStatus = 'escalated';
+    } else if (record || (level !== null && level >= 2)) {
+      escalationStatus = 'recorded';
+    }
 
     return {
-      status: String(utils.firstDefined(source.safety_status, source.status, 'unknown')).toLowerCase(),
+      status: status,
       escalationStatus: escalationStatus,
-      trustedContactNotifiedAt: utils.firstDefined(
-        source.trusted_contact_notified_at,
-        source.contact_notified_at,
-        source.escalated_at
-      ),
-      missedCheckins: utils.firstDefined(source.missed_checkins, source.missed_check_ins, null),
-      lastCheckinAt: utils.firstDefined(source.last_checkin_at, source.last_check_in_at, null),
-      message: utils.firstDefined(source.message, source.detail, null)
+      escalationLevel: level,
+      riskLevel: riskLevel,
+      riskScore: utils.toNumber(source.risk_score),
+      safetyScore: utils.toNumber(source.safety_score),
+      anomalies: anomalies,
+      recommendedAction: utils.firstDefined(source.recommended_action, null),
+      nextEscalationAt: utils.firstDefined(source.next_escalation_at, null),
+      assessmentSource: utils.firstDefined(source.assessment_source, null),
+      // The in-app escalation record, if one exists. notificationSent is the backend's own
+      // flag; today it is always false because no SMS/call/email provider is configured.
+      escalation: record ? {
+        level: recordLevel,
+        message: utils.firstDefined(record.message, null),
+        notificationSent: record.notification_sent === true,
+        requiresUserConfirmation: record.requires_user_confirmation === true,
+        recordedAt: utils.firstDefined(record.recorded_at, null)
+      } : null,
+      message: record ? utils.firstDefined(record.message, null) : null,
+      // Kept for compatibility with demo.js / renderContact. The backend never reports a
+      // notification, so this is always null for real journeys.
+      trustedContactNotifiedAt: null,
+      missedCheckins: null,
+      lastCheckinAt: null,
+      isAssessment: true
     };
   }
 
@@ -303,7 +374,9 @@
         completedAt: utils.firstDefined(item.completed_at, item.end_time, null),
         status: String(utils.firstDefined(item.status, 'completed')).toLowerCase(),
         safetyStatus: String(utils.firstDefined(item.safety_status, 'unknown')).toLowerCase(),
-        checkinCount: Number(utils.firstDefined(item.checkin_count, item.check_ins_count, 0)) || 0,
+        // GET /api/journeys list items carry no check-in count. null means "unknown", which
+        // must not be shown as 0 (the journey may well have had check-ins).
+        checkinCount: utils.toNumber(utils.firstDefined(item.total_checkins, item.checkin_count, item.check_ins_count)),
         expectedDurationMinutes: Number(utils.firstDefined(item.expected_duration_minutes, 0)) || 0
       };
     });
@@ -318,9 +391,11 @@
       headers: { Accept: 'application/json' },
       signal: controller.signal
     })
-      .then(function () {
+      .then(function (response) {
         clearTimeout(timeout);
-        return true;
+        // /api/health answers 503 when the service is up but its database is not.
+        // That is not "connected", so only a 2xx counts.
+        return response.ok;
       })
       .catch(function () {
         clearTimeout(timeout);
@@ -357,12 +432,10 @@
       });
     },
 
-    getHistory: function (studentName) {
-      var url = cfg.ENDPOINTS.history();
-      if (studentName) {
-        url += '?student_name=' + encodeURIComponent(studentName);
-      }
-      return request(url, { method: 'GET' });
+    // GET /api/journeys returns { journeys: [...], total, limit, offset } for all journeys.
+    // The backend does not support a student_name filter, so none is sent.
+    getHistory: function () {
+      return request(cfg.ENDPOINTS.history(), { method: 'GET' });
     },
 
     getSafety: function (journeyId) {
