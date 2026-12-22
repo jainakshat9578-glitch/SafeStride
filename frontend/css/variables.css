@@ -1,0 +1,54 @@
+/* SafeStride design tokens */
+:root {
+  color-scheme: dark;
+
+  --bg-0: #060a14;
+  --bg-1: #090f1e;
+  --bg-2: #0d1528;
+  --surface: #111a30;
+  --surface-raised: #151f38;
+  --surface-hover: #1a2542;
+  --surface-inset: #0c1325;
+
+  --border: rgba(148, 163, 184, 0.12);
+  --border-strong: rgba(148, 163, 184, 0.24);
+
+  --text: #e9eef8;
+  --text-muted: #96a3ba;
+  --text-faint: #66758e;
+
+  --accent: #8b5cf6;
+  --accent-strong: #7c4dff;
+  --blue: #3b82f6;
+  --cyan: #22d3ee;
+  --safe: #34d399;
+  --safe-soft: rgba(52, 211, 153, 0.14);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.14);
+  --danger: #fb7185;
+  --danger-soft: rgba(251, 113, 133, 0.14);
+  --info: #60a5fa;
+  --info-soft: rgba(96, 165, 250, 0.14);
+
+  --gradient: linear-gradient(135deg, #8b5cf6 0%, #3b82f6 100%);
+  --gradient-soft: linear-gradient(135deg, rgba(139, 92, 246, 0.16), rgba(59, 130, 246, 0.16));
+  --glow: 0 0 0 1px rgba(139, 92, 246, 0.25), 0 12px 40px rgba(59, 130, 246, 0.18);
+
+  --radius-sm: 10px;
+  --radius: 16px;
+  --radius-lg: 22px;
+  --radius-pill: 999px;
+
+  --shadow-sm: 0 4px 16px rgba(2, 6, 23, 0.35);
+  --shadow: 0 20px 50px rgba(2, 6, 23, 0.45);
+
+  --font-body: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-display: "Plus Jakarta Sans", "Inter", system-ui, sans-serif;
+
+  --sidebar-width: 264px;
+  --topbar-height: 72px;
+  --bottom-nav-height: 72px;
+  --content-max: 1180px;
+
+  --transition: 180ms ease;
+}
